@@ -1,0 +1,58 @@
+name: Build OPDTouchControl
+
+# Builds tools/tb710fu-touch-suite/OPDTouchControl (on-screen keyboard + control UI)
+# on a GitHub-hosted macOS 26 runner and uploads OPDTouchControl.app.zip.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/tb710fu-touch-suite/OPDTouchControl/**"
+      - "package/Tb710fuInput/**"
+      - "tools/tb710fu-touch-suite/OPDUnlock/**"
+      - ".github/workflows/touch-control.yml"
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          swiftc --version
+
+      - name: Build OPDTouchControl.app
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$OUT"
+
+      - name: Verify bundle
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/out/OPDTouchControl.app"
+          test -x "$APP/Contents/MacOS/OPDTouchControl"
+          test -x "$APP/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/MacOS/OPDTouchControlWidget"
+          test -s "$APP/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/Resources/Metadata.appintents/extract.actionsdata"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          file "$APP/Contents/MacOS/OPDTouchControl"
+          du -sh "$APP"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/out"
+          ditto -c -k --keepParent OPDTouchControl.app OPDTouchControl.app.zip
+          ls -l OPDTouchControl.app.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OPDTouchControl.app
+          path: ${{ runner.temp }}/out/OPDTouchControl.app.zip
+          if-no-files-found: error
+          retention-days: 14
