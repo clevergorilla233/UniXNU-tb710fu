@@ -132,6 +132,11 @@ class Tb710fuBattery : public IOPMPowerSource {
     uint32_t sdpLimit = 0;
     bool autoSdp = true;
     Tb710fuPowerLink *link = nullptr;
+    volatile uint32_t probeReqSeq = 0, probeDoneSeq = 0;
+    uint32_t probeOp = 0, probeProp = 0, probeVal = 0;
+    uint32_t probeActive = 0, probeActiveOp = 0, probeActiveProp = 0;
+    uint32_t probeReplyProp = 0, probeReplyVal = 0, probeReplies = 0;
+    int32_t probeReplyRc = -1;
 
     static void linkState(void *context, int up) {
         Tb710fuBattery *self = static_cast<Tb710fuBattery *>(context);
@@ -545,6 +550,10 @@ class Tb710fuBattery : public IOPMPowerSource {
         // A diagnostic, not a persistent power-source setting. Keeping it
         // out of the PS dictionary lets a later missing GET retire the key.
         optionalReading("ChargeControlLimit", s.ctrl_limit_ua >= 1000 ? s.ctrl_limit_ua / 1000 : -1);
+        setProperty("Tb710fuUsbSession", (uint64_t)bm.usb_session, 32);
+        setProperty("Tb710fuUsbLimitSets", (uint64_t)bm.limit_sets, 32);
+        setProperty("Tb710fuUsbLimitTries", (uint64_t)bm.limit_tries, 32);
+        setProperty("Tb710fuUsbLimitResult", (uint64_t)(uint32_t)bm.limit_result, 32);
         publishBatteryData(s);
         OSDictionary *adapter = OSDictionary::withCapacity(5);
         if (adapter) {
@@ -703,6 +712,19 @@ class Tb710fuBattery : public IOPMPowerSource {
                 continue;
             }
             if (!self->wasUp) continue;
+            if (self->probeActive && length >= 24 && ucsi_get32(data) == TB710FU_BATTMGR_OWNER &&
+                ucsi_get32(data + 4) == TB710FU_BATTMGR_TYPE_REQUEST &&
+                ucsi_get32(data + 8) == self->probeActiveOp &&
+                ucsi_get32(data + 12) == self->probeActiveProp) {
+                self->probeReplyProp = ucsi_get32(data + 12);
+                self->probeReplyVal = ucsi_get32(data + 16);
+                self->probeReplyRc = static_cast<int32_t>(ucsi_get32(data + 20));
+                self->probeReplies++;
+                self->probeActive = 0;
+                tb710fu_battmgr_refresh(&self->bm, 0);
+                self->pump();
+                continue;
+            }
             const uint32_t usbEvents = self->bm.usb_events;
             const int result = tb710fu_battmgr_receive(&self->bm, data, length);
             if (usbEvents != self->bm.usb_events) {
@@ -713,6 +735,25 @@ class Tb710fuBattery : public IOPMPowerSource {
             }
             if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
             self->handle(result);
+        }
+        if (self->wasUp && self->link &&
+            __atomic_load_n(&self->probeReqSeq, __ATOMIC_ACQUIRE) != self->probeDoneSeq) {
+            self->probeDoneSeq = __atomic_load_n(&self->probeReqSeq, __ATOMIC_ACQUIRE);
+            uint8_t pkt[TB710FU_BATTMGR_REQUEST_BYTES];
+            auto put32 = [](uint8_t *p, uint32_t v) {
+                p[0] = static_cast<uint8_t>(v); p[1] = static_cast<uint8_t>(v >> 8);
+                p[2] = static_cast<uint8_t>(v >> 16); p[3] = static_cast<uint8_t>(v >> 24);
+            };
+            put32(pkt + 0, TB710FU_BATTMGR_OWNER);
+            put32(pkt + 4, TB710FU_BATTMGR_TYPE_REQUEST);
+            put32(pkt + 8, self->probeOp);
+            put32(pkt + 12, 0u);
+            put32(pkt + 16, self->probeProp);
+            put32(pkt + 20, self->probeVal);
+            self->probeActive = 1u;
+            self->probeActiveOp = self->probeOp;
+            self->probeActiveProp = self->probeProp;
+            (void)tb710fu_power_link_send(self->link, pkt, sizeof(pkt));
         }
     }
     static void requestAction(OSObject *owner, IOTimerEventSource *) {
@@ -743,6 +784,22 @@ public:
         OSSafeReleaseNULL(pack);
         OSSafeReleaseNULL(packLabel);
         IOPMPowerSource::free();
+    }
+    int submitUsbProbe(uint32_t op, uint32_t prop, uint32_t val) {
+        if (!wasUp || !link || !inbox) return -19;
+        probeOp = op;
+        probeProp = prop;
+        probeVal = val;
+        __atomic_add_fetch(&probeReqSeq, 1u, __ATOMIC_RELEASE);
+        inbox->interruptOccurred(nullptr, nullptr, 0);
+        return 0;
+    }
+    size_t usbProbeStatus(char *buf, size_t cap) const {
+        if (!buf || cap == 0u) return 0u;
+        const int n = snprintf(buf, cap, "op=%#x prop=%u sent=%u -> rprop=%u rval=%u rc=%d n=%u",
+                               probeOp, probeProp, probeVal, probeReplyProp, probeReplyVal,
+                               probeReplyRc, probeReplies);
+        return n > 0 ? (static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1u) : 0u;
     }
     bool startBattery() {
         tb710fu_battmgr_init(&bm);
@@ -787,6 +844,24 @@ OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService)
 
 // Called by Macos27Services.cpp before postModLoad (the constructor below is deferred, like the AES class).
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp");
+
+static Tb710fuBattery *gBatteryInstance = nullptr;
+
+extern "C" int tb710fu_battery_usb_probe(uint32_t op, uint32_t prop, uint32_t val)
+{
+    Tb710fuBattery *b = __atomic_load_n(&gBatteryInstance, __ATOMIC_ACQUIRE);
+    return b ? b->submitUsbProbe(op, prop, val) : -19;
+}
+
+extern "C" size_t tb710fu_battery_usb_probe_status(char *buf, size_t cap)
+{
+    Tb710fuBattery *b = __atomic_load_n(&gBatteryInstance, __ATOMIC_ACQUIRE);
+    if (!b) {
+        const int n = snprintf(buf, cap, "unavailable");
+        return n > 0 ? static_cast<size_t>(n) : 0u;
+    }
+    return b->usbProbeStatus(buf, cap);
+}
 
 extern "C" void tb710fu_battery_report(void)
 {
@@ -849,5 +924,6 @@ extern "C" void tb710fu_battery_start(void)
         battery->release();
         return;
     }
+    __atomic_store_n(&gBatteryInstance, battery, __ATOMIC_RELEASE);
     battery->release();  // the platform's attachment keeps it
 }

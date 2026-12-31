@@ -1748,6 +1748,7 @@ void gpuInterruptHandler(void *cookie)
 }
 
 static volatile uint32_t gGpuResetting = 0u;
+static volatile uint32_t gGpuSleeping = 0u;
 
 IOReturn gpuRestartHandler(void *, NativeAdrenoRing *ring, uint32_t completed)
 {
@@ -1868,6 +1869,14 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
+        if (__atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) != 0u) {
+            if (level > 1u && hfiHealthy() && sendDcvsVote(1u)) {
+                level = 1u;
+            }
+            idleSleepMs = 2000u;
+            prevTime = mach_absolute_time();
+            continue;
+        }
         if (__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE) != 0u) {
             prevTime = mach_absolute_time();
             continue;
@@ -1963,21 +1972,26 @@ void dcvsWorker(void *, wait_result_t)
         const unsigned effPct = (highTicks >= 2u) ? pct : ewmaPct;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
         __atomic_store_n(&gDcvsEwmaBusy, ewmaPct, __ATOMIC_RELAXED);
-        const bool activeRender = (pct >= 5u) || (ewmaPct >= 5u) || (fenceAgeNs <= 150000000ull);
+        // Only genuine heavy 3D rendering suppresses secondary-core PSCI C4;
+        // desktop, web, and video compositing stay below 30% GPU utilization.
+        const bool activeRender = (pct >= 35u) || (ewmaPct >= 30u);
         __atomic_store_n(&gDcvsActiveRender, activeRender ? 1u : 0u, __ATOMIC_RELAXED);
         // The vote which applied during the measured interval, before the next decision.
         gDcvsSample.publish(now, kTbGpuMHz[level], pct, temp, ok);
 
         // UI floors only apply with a lit panel and a successful BCL handshake.
-        // Background compute still scales on real GPU busy time.
-        const unsigned uiFloor = (extended && ok && (dispBoost || touchBoost))
-                                     ? policy.gpuFloor
-                                     : ((screenOn && extended && ok && fenceAgeNs <= timing.fenceNs) ? 4u : timing.idleFloor);
-        idleSleepMs = (extended && (dispBoost || touchBoost) && !cooling)
+        // Only real touch or Performance-mode continuous rendering raises the full
+        // interaction floor; passive video/web compositing stays near idle OPP.
+        const unsigned uiFloor = (!screenOn || !extended || !ok)
+                                     ? timing.idleFloor
+                                     : ((touchBoost || (mode == TbPower::Performance && dispBoost))
+                                            ? policy.gpuFloor
+                                            : ((dispBoost && mode == TbPower::Balanced) ? 2u : timing.idleFloor));
+        idleSleepMs = (extended && (touchBoost || (mode == TbPower::Performance && dispBoost)) && !cooling)
                           ? 6u
                           : ((level <= timing.idleFloor && !cooling && !touchBoost && !dispBoost && effPct < 3u && fenceAgeNs >= timing.idlePollNs)
                                  ? (!screenOn ? 1000u : (extended ? policy.idleGpuMs : 40u))
-                                 : ((stockDvfs == 1u) ? 16u : 32u));
+                                 : (!screenOn ? 1000u : ((stockDvfs == 1u) ? 16u : 32u)));
         // Dynamically glide into the 680-770 MHz sweet spot (lvl 8-10) during
         // active 3D gaming so GPU never drops to 578-629 MHz (>8 ms frame misses)
         // while staying below 903 MHz waste heat unless real GPU load >= 72%.
@@ -2455,4 +2469,16 @@ extern "C" void tb710fu_a750_cmd(const char *arg)
         return;
     }
     tb710fu_a750_report();
+}
+
+extern "C" void tb710fu_a750_sleep_prepare(void)
+{
+    __atomic_store_n(&gGpuSleeping, 1u, __ATOMIC_RELEASE);
+    tb710fu_interaction_started(mach_absolute_time());
+}
+
+extern "C" void tb710fu_a750_sleep_resume(void)
+{
+    __atomic_store_n(&gGpuSleeping, 0u, __ATOMIC_RELEASE);
+    tb710fu_interaction_started(mach_absolute_time());
 }

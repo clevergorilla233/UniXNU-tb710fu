@@ -57,7 +57,7 @@ int main() {
         assert(normal.cpuFloorKHz[i] <= high.cpuFloorKHz[i]);
     }
     assert(low.interactionMs < normal.interactionMs && normal.interactionMs < high.interactionMs);
-    assert(low.idleGpuMs == 40 && normal.idleGpuMs == 16 && high.idleGpuMs == 24);
+    assert(low.idleGpuMs == 64 && normal.idleGpuMs == 32 && high.idleGpuMs == 24);
     assert(low.gpuFloor < normal.gpuFloor && normal.gpuFloor <= high.gpuFloor);
     assert(low.l3FloorKHz < normal.l3FloorKHz && normal.l3FloorKHz < high.l3FloorKHz);
     const auto automatic = gpuTiming(Balanced, true, true, false);
@@ -163,6 +163,22 @@ int main() {
     };
     assert(!edge(0, 300) && !edge(3, 249) && !edge(3, 720));
     assert(edge(3, 719) == normal.cpuFloorKHz[3]);
+    // Keep all lit-panel holds and background demand at or above 4%.
+    for (unsigned d = 0; d < 4; ++d) {
+        for (unsigned ticks = 0; ticks <= 16; ++ticks) {
+            const CpuDomainActivity sample = {ticks};
+            for (unsigned mask = 0; mask < 4; ++mask) {
+                const bool off = mask & 1, fast = mask & 2;
+                const bool hold = d && ticks < (fast ? 16u : 6u);
+                assert(sample.holdFloor(d, 39, off, fast) == (hold && !off && d != 1));
+                assert(sample.holdFloor(d, 40, off, fast) == hold);
+                for (int m = Balanced; m <= Performance; ++m) {
+                    const unsigned normalHold = fast ? (m == Performance ? 12u : 4u) : 3u;
+                    assert(cpuDownHold(m, off, fast, d == 1) == (off ? 1u : (d == 1 ? 2u : normalHold)));
+                }
+            }
+        }
+    }
     CpuPeerThermal thermal = {};
     assert(!thermal.ready(10, 128));
     thermal.update(10, true, true, false);

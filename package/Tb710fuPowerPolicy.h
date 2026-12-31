@@ -16,11 +16,11 @@ struct Policy {
 };
 
 constexpr Policy policies[] = {
-    {{1459200, 1920000, 2169600, 1920000}, 1344000, 6, 300, 16, 16},
-    {{ 998400, 1344000, 1555200, 1344000},  960000, 4, 120, 40, 16},
+    {{ 960000, 1344000, 1497600, 1344000},  960000, 3, 200, 32, 24},
+    {{ 729600,  960000, 1075200,  960000},  729600, 2, 100, 64, 32},
     {{1459200, 2112000, 2419200, 2112000}, 1536000, 6, 400, 24, 24},
 };
-constexpr unsigned saverCapKHz[] = {1689600, 2112000, 2419200, 2112000};
+constexpr unsigned saverCapKHz[] = {1344000, 1497600, 1708800, 1497600};
 
 constexpr bool valid(int mode) { return mode >= Balanced && mode <= Performance; }
 
@@ -95,6 +95,14 @@ constexpr unsigned limitGpuVote(int mode, unsigned requested, unsigned current,
 }
 
 constexpr unsigned cpuQuietPm = 250, cpuTopPm = 720, cpuQuietFastTicks = 16;
+constexpr unsigned cpuIdlePm = 40;
+
+constexpr unsigned cpuDownHold(int mode, bool screenOff, bool fastPoll, bool d1Idle) {
+    if (screenOff) return 1u;
+    if (d1Idle) return 2u;
+    if (!fastPoll) return 3u;
+    return mode == Performance ? 12u : 4u;
+}
 
 // GPU DCVS publishes the sample separately from the last known temperature.
 // Invalid readings must revoke the extra vote without clearing existing caps.
@@ -116,6 +124,13 @@ struct CpuPeerThermal {
 // that edge only. A domain below cpuTopPm cannot itself be the >=800 pm peer.
 struct CpuDomainActivity {
     unsigned quietTicks;
+
+    // Six idle samples span 1.5 s with the panel dark. Release the temporary
+    // floor at the same <4% threshold already used for the shared APC1 rail.
+    bool holdFloor(unsigned domain, uint64_t busyPm, bool screenOff, bool fastPoll) const {
+        if (!domain || ((screenOff || domain == 1u) && busyPm < cpuIdlePm)) return false;
+        return quietTicks < (fastPoll ? cpuQuietFastTicks : 6u);
+    }
 
     unsigned update(int mode, unsigned domain, uint64_t busyPm, bool hotDomain,
                     bool screenOn, bool cooling) {
@@ -143,8 +158,8 @@ constexpr GpuTiming gpuTiming(int mode, bool screenOn, bool extended, bool cooli
     if (mode == Performance && screenOn && extended && !cooling) {
         return {1u, 500 * ms, 250 * ms, 350 * ms, 350 * ms, 450 * ms, 250 * ms, 450 * ms};
     }
-    return {1u, (mode == Saver ? 100 : 200) * ms, 180 * ms, (mode == Saver ? 100 : 220) * ms,
-            150 * ms, 400 * ms, 120 * ms, 180 * ms};
+    return {1u, (mode == Saver ? 80 : 150) * ms, 100 * ms, (mode == Saver ? 80 : 120) * ms,
+            80 * ms, 300 * ms, 80 * ms, 100 * ms};
 }
 
 // Only the leading edge of a confirmed interaction can start a warm-up.

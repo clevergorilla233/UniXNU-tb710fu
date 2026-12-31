@@ -252,16 +252,17 @@ int main() {
         start = worker.index("for (;;) {") + len("for (;;) {")
         wait = worker.index("wifiIdleWait(waitMs")
         park = worker.index("for (;;) {", worker.index("__atomic_store_n(&gSleepAck"))
-        parked_wait = worker.index("wifiIdleWait(100", park)
+        parked_wait = worker.index("wifiIdleWait(", park)
         self.run_cpp([
             IDLE_HARNESS, helpers,
+            "static int nw_wifi_step(void) { return 0; }",
             "void iteration(bool tx) {",
             worker[start:worker.index("if (request & 1u)")],
             "assert(!(request & 1u)); unsigned waitMs = 5; if (tx) wifiIdleWake();",
             worker[wait:worker.index(";", wait) + 1],
             "}",
             # Resume after the standby generation check, just before waiting.
-            "void resume() { const uint32_t request = 1; gSleepGeneration = request;",
+            "void resume() { const uint32_t request = 1; const bool keepAssoc = false; gSleepGeneration = request;",
             worker[park:parked_wait],
             "++gSleepGeneration; wifiIdleWake();",
             worker[parked_wait:worker.index("}", parked_wait) + 1],
