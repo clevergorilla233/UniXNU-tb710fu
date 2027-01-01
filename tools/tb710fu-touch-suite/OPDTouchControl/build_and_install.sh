@@ -49,11 +49,13 @@ echo "==> [2/5] Compiling Native macOS 26/27 Liquid Glass Control Center + Hardw
 control_args=(-parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -import-objc-header "$SCRIPT_DIR/OPDHidBridge.h" \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
+  "$SCRIPT_DIR/OPDPanelPower.swift" \
   "$SCRIPT_DIR/OPDRotationWindowAdapter.swift" \
   "$SCRIPT_DIR/TBRotationTransition.swift" \
   "$SCRIPT_DIR/OPDLiquidGlassUI.swift" \
   "$SCRIPT_DIR/OPDPopoverView.swift" \
   "$SCRIPT_DIR/OPDMainWindow.swift" \
+  "$SCRIPT_DIR/OPDAudioIdleService.swift" \
   "$SCRIPT_DIR/TB710FUAudio.swift" \
   "$SCRIPT_DIR/TB710FUAudioView.swift" \
   "$SCRIPT_DIR/TBPenBattery.swift" \
@@ -87,7 +89,7 @@ control_args=(-parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
   -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
   -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework CoreBluetooth \
-  -Xlinker -lc++)
+  -framework ServiceManagement -Xlinker -lc++)
 swiftc "${control_args[@]}" -o "$APP/Contents/MacOS/OPDTouchControl"
 if [ "${OPD_TEST_CONTROL_WINDOW:-0}" = 1 ]; then
   swiftc "${control_args[@]}" -DOPD_WINDOW_HOST_TEST \
@@ -120,13 +122,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
         <string>MacOSX</string>
     </array>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>12</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>用于请求 macOS 显示重启或关机确认窗口。</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>手动搜索并连接联想手写笔，或在开启电量显示后读取已连接手写笔的电量和充电状态。</string>
 </dict>
@@ -178,13 +182,13 @@ cat > "$APPEX/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0</string>
+    <string>3.0</string>
     <key>CFBundleSupportedPlatforms</key>
     <array>
         <string>MacOSX</string>
     </array>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>12</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSExtension</key>
@@ -254,6 +258,19 @@ if [ -z "$SIGN_ID" ]; then
   SIGN_DESC="ad-hoc (fallback)"
 fi
 echo "    Signing mode: $SIGN_DESC"
+# Embed the helper without registering it. Only the settings switch may
+# request approval. The legacy observation plist is not an app service.
+service=org.unixnu.opd-audio-idle
+daemon="$APP/Contents/Library/LaunchDaemons/$service.plist"
+guard="$APP/Contents/MacOS/tb710fu-audiomxd-guard"
+mkdir -p "$APP/Contents/Library/LaunchDaemons"
+cp "$SCRIPT_DIR/$service.plist" "$daemon"
+plutil -lint "$daemon"
+test "$(plutil -extract Label raw "$daemon")" = "$service"
+test "$APP/$(plutil -extract BundleProgram raw "$daemon")" = "$guard"
+bash "$REPO_ROOT/tools/tb710fu-audio-idle/build.sh" "$APP/Contents/MacOS"
+codesign --force --identifier "$service" --sign "$SIGN_ID" "$guard"
+codesign --verify --strict "$guard"
 codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/widget.entitlements" "$APPEX"
 codesign --force --sign "$SIGN_ID" "$APP"
 

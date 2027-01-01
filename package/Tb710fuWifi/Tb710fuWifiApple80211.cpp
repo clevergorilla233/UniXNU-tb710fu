@@ -179,6 +179,7 @@ lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
 bool gParked;  // gLock serializes the UI and standby radio requests.
+uint32_t gParked5GHz; // gLock, only the last live station channel during a physical park.
 bool radio_parked() { return __atomic_load_n(&gParked, __ATOMIC_ACQUIRE); }
 unsigned gPowerReads;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
@@ -734,6 +735,7 @@ int apple80211(bool set, apple80211req &rq) {
       else { gLinkSuppressed = false; }
       lck_mtx_lock(gLock);
       const bool powered = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
+      if (!powered) gParked5GHz = 0;
       const bool finishCache = !powered && cancel_scan_locked();
       if (!radio_parked()) nw_wifi_power(powered);
       lck_mtx_unlock(gLock);
@@ -1345,9 +1347,17 @@ extern "C" void sheng_wifi_system_power(bool awake) {
   nw_wifi_status before{};
   if (!awake) nw_wifi_status_get(&before);
   lck_mtx_lock(gLock);
+  const bool powered = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
+  if (!awake) {
+    gParked5GHz = powered && before.state == NW_STA_UP &&
+                  before.freq_mhz >= 5000 && before.freq_mhz < 5925 ? before.freq_mhz : 0;
+  } else if (radio_parked()) {
+    nw_wifi_prefer_resume_channel(powered ? gParked5GHz : 0);
+    gParked5GHz = 0;
+  }
   __atomic_store_n(&gParked, !awake, __ATOMIC_RELEASE);
   const bool finishCache = !awake && cancel_scan_locked();
-  nw_wifi_power(awake && __atomic_load_n(&gPower, __ATOMIC_ACQUIRE));
+  nw_wifi_power(awake && powered);
   lck_mtx_unlock(gLock);
   if (finishCache) publish_scan_done();
   if (!awake) {

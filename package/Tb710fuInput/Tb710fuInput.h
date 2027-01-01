@@ -34,13 +34,20 @@ uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value);
 /* Dual SY7758 backlight power & brightness control (i2c6 master + i2c2 slave). */
 void tb710fu_backlight_init(void);
 bool tb710fu_backlight_power(bool on);
+/* Sleep may undo only its own successful on -> off transition. */
+bool tb710fu_backlight_park(uint32_t *offGeneration);
+bool tb710fu_backlight_unpark(uint32_t offGeneration);
 bool tb710fu_backlight_is_off(void);
 uint32_t tb710fu_backlight_power_gen(void);
+/* Returns 1 for dark, 0 for lit, -1 for a busy or unavailable controller. */
+int tb710fu_backlight_snapshot(uint32_t *edges, uint64_t *awakeMs, uint64_t *darkMs, uint32_t *failures);
 bool tb710fu_backlight_native_is_zero(void);
 int tb710fu_backlight_set_level(uint32_t level);
 void tb710fu_backlight_report(void);
 int tb710fu_backlight_panel_get(int *percent);
 int tb710fu_backlight_panel_set(int percent);
+int tb710fu_lock_display_state(void);
+int tb710fu_lock_display_request(int value, int pid);
 bool tb710fu_backlight_start_native(int *percent);
 void tb710fu_backlight_submit_native(uint64_t bits);
 
@@ -67,6 +74,7 @@ int tb710fu_torch_set_ma(int ma);
 /* Double-tap-to-wake enable (0/1). */
 int tb710fu_double_tap_wake_get(void);
 void tb710fu_double_tap_wake_set(int enabled);
+void tb710fu_touch_panel_changed(void);
 
 /* Keep-awake / no-sleep mode (0/1): screen off only, skip deep standby sleep. */
 int tb710fu_no_sleep_get(void);
@@ -79,6 +87,12 @@ size_t tb710fu_sleep_drain_status(char *dst, size_t capacity);
 
 /* NT36532 active stylus and CPS8601 magnetic charging dock. */
 int tb710fu_pen_get(void);
+int tb710fu_pen_sleep_get(void);
+uint64_t tb710fu_pen_sleep_token(void);
+void tb710fu_pen_sleep_relit(uint64_t token);
+void tb710fu_pen_sleep_set(int enabled);
+size_t tb710fu_pen_sleep_status(char *dst, size_t capacity);
+size_t tb710fu_pen_sleep_detail(char *dst, size_t capacity);
 uint32_t tb710fu_pen_activity(void);
 uint32_t tb710fu_pen_dock_state(void);
 // Internal HCI matching only. +/-1 is the dock, +/-2 is an off-dock
@@ -95,6 +109,7 @@ struct tb710fu_pen_dock_snapshot {
 };
 struct tb710fu_pen_dock_snapshot tb710fu_pen_dock_read(uint64_t now_ms);
 size_t tb710fu_torch_status(char *dst, size_t capacity);
+size_t tb710fu_standby_status(char *dst, size_t capacity);
 size_t tb710fu_pen_status(char *dst, size_t capacity);
 size_t tb710fu_touch_status(char *dst, size_t capacity);
 void tb710fu_pen_set(int enabled);

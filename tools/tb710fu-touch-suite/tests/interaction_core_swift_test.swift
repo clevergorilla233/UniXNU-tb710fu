@@ -57,7 +57,246 @@ struct InteractionCoreSwiftTest {
         print("PASS: interaction_core_swift_test (9/9 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display + pen + lock/focus)")
     }
 
+    private static func testPanelSleep() {
+        typealias Row = [String: Any]
+        func seat(_ uid: Int, _ audit: Int, _ on: Bool, _ done: Bool) -> Row {
+            ["kCGSSessionUserIDKey": uid, "kCGSSessionAuditIDKey": audit,
+             "kCGSSessionOnConsoleKey": on, "kCGSessionLoginDoneKey": done]
+        }
+        let desktop = seat(501, 1001, true, true)
+        let old = seat(501, 1001, false, true)
+        let login = seat(0, 1002, true, false)
+        let edge = "v=1 off=0 ready=1 setup_err=0 entries=4 restores=4 powered="
+        let board = OPDStandbyEdge(edge + "5")!
+        let other = OPDStandbyEdge(edge + "6")!
+        for bad in [old, login, seat(501, 0, true, true), seat(502, 1003, true, true),
+                    desktop.merging(["CGSSessionScreenIsLocked": true]) { _, b in b }] {
+            check(OPDPanelSleep(uid: 501, session: bad, board: board, now: 1) == nil, "desktop only")
+        }
+        let tap = OPDPanelSleep(uid: 501, session: desktop, board: board, now: 1)!
+        var ignored = tap
+        check(ignored.observe(now: 5, current: board, covered: true, session: desktop,
+                              ready: false, lockedUsers: nil) == .cancel, "no login by deadline")
+        check(ignored.unchangedDesktop(session: desktop, current: board), "native fallback on ignored switch")
+        check(!ignored.unchangedDesktop(session: desktop, current: other), "no fallback after wake")
+        ignored.noteResignation()
+        check(!ignored.unchangedDesktop(session: desktop, current: board), "no fallback after resignation")
+        var intent = tap
+        check(intent.observe(now: 1.1, current: board, covered: true, session: desktop, ready: false,
+                             lockedUsers: nil) == .wait, "slow session handoff")
+        check(intent.observe(now: 2.8, current: board, covered: true, session: old, ready: false,
+                             lockedUsers: [login, old]) == .wait, "wait for stable departure")
+        check(intent.observe(now: 3.0, current: board, covered: true, session: old, ready: true,
+                             lockedUsers: [login, old]) == .wait, "first login sample")
+        let pending = intent
+        check(!pending.unchangedDesktop(session: desktop, current: board), "never re-lock a returning user")
+        check(intent.observe(now: 3.20, current: board, covered: true, session: old, ready: true,
+                             lockedUsers: [old, login]) == .sleep, "one same-console sleep")
+        check(intent.observe(now: 3.40, current: board, covered: true, session: old, ready: true,
+                             lockedUsers: [old, login]) == .cancel, "never replay")
+        let wrongUser = seat(502, 1003, true, true)
+        let replaced = seat(0, 1004, true, false)
+        let cases: [(Double, OPDStandbyEdge?, Bool, Row?, [Row]?)] = [
+            (3.2, nil, true, old, [old, login]), (3.2, other, true, old, [old, login]),
+            (3.2, board, false, old, [old, login]), (5, board, true, old, [old, login]),
+            (3.2, board, true, desktop, [desktop]), (3.2, board, true, old, nil),
+            (3.2, board, true, old, [login]), (3.2, board, true, old, [old, wrongUser]),
+            (3.2, board, true, old, [old, login, wrongUser]), (3.2, board, true, old, [old, replaced]),
+            (3.2, board, true, seat(501, 1010, false, true), [old, login]),
+            (3.2, board, true, old, [old, seat(0, 1002, true, true)])
+        ]
+        for (now, current, cover, user, users) in cases {
+            var stale = pending
+            check(stale.observe(now: now, current: current, covered: cover, session: user,
+                                ready: true, lockedUsers: users) == .cancel, "discard changed state")
+            check(stale.observe(now: 3.6, current: board, covered: true, session: old,
+                                ready: true, lockedUsers: [old, login]) == .cancel, "no delayed sleep")
+        }
+        print("PASS panel sleep: one locked login, \(cases.count) cancellations, no replays")
+    }
+
+    private static func testBoardWake() {
+        let prefix = "v=1 off=0 edges=10 ready=1 setup_err=0 "
+        let raw = prefix + "entries=2 restores=2 powered=3 phase=5 reason=1"
+        let before = OPDStandbyEdge(prefix + "entries=1 restores=1 powered=2")!
+        let after = OPDStandbyEdge(raw)!
+        let dark = OPDStandbyEdge(raw.replacingOccurrences(of: "off=0", with: "off=1"))!
+        for bad in ["", prefix, raw + " powered=3", raw + " v=2",
+                    raw.replacingOccurrences(of: "ready=1", with: "ready=0"),
+                    raw.replacingOccurrences(of: "off=0", with: "off=2"),
+                    raw.replacingOccurrences(of: "powered=3", with: "powered=-1")] {
+            check(OPDStandbyEdge(bad) == nil, "ignore partial or incompatible status")
+        }
+        var cycle = OPDSleepLockCycle()
+        check(cycle.announce(now: 2, eligible: true, board: before), "armed from desktop")
+        let g = cycle.generation
+        func hint(_ board: OPDStandbyEdge?, _ token: UInt64, cover: Bool = true,
+                  owner: Bool = true, now: Double = 8) -> UInt64? {
+            cycle.boardWake(token, now: now, board: board, covered: cover, ownerLocked: owner)
+        }
+        for status in ["entries=1 restores=1 powered=3", "entries=2 restores=2 powered=2",
+                       "entries=2 restores=1 powered=3", "entries=3 restores=3 powered=4"] {
+            check(hint(OPDStandbyEdge(prefix + status), g) == nil, "cancelled, entering or missed wake")
+        }
+        check(hint(nil, g) == nil && hint(dark, g) == nil && hint(before, g) == nil,
+              "no early switch on missing data or dark wake")
+        check(hint(after, g, cover: false) == nil && hint(after, g, owner: false) == nil &&
+              hint(after, g &+ 1) == nil && hint(after, g, now: 65) == nil, "require live eligible cycle")
+        check(hint(after, g) == g && hint(after, g) == nil && cycle.systemWake(now: 9) == nil,
+              "single resume before AppKit callback")
+        func decide(_ stamp: OPDStandbyEdge?, visible: Bool = true, policy: Bool? = true) -> OPDSleepLockCycle.Decision {
+            cycle.decide(g, now: 9, panelLit: true, visible: visible, owner: true, locked: true,
+                         immediate: policy, switching: false, settled: false, directReady: true, coveredResume: stamp)
+        }
+        check(decide(nil) == .wait && decide(dark) == .wait && decide(after, visible: false) == .wait,
+              "keep curtain and visibility checks")
+        check(decide(after, policy: nil) == .wait && decide(after, policy: false) == .wait,
+              "changed or missing grace must settle")
+        check(decide(after) == .locked && decide(after) == .ignore, "do not queue two turns after a proven wake")
+        check(cycle.announce(now: 10, eligible: false, board: before) && cycle.pendingBoardWake == nil,
+              "never accelerate a delayed policy")
+        check(cycle.systemWake(now: 11) != nil, "normal didWake fallback")
+        cycle.end()
+        check(cycle.announce(now: 12, eligible: true, board: before) &&
+              hint(after, g, now: 13) == nil && cycle.systemWake(now: 13) != nil, "old deadline after unlock")
+        print("PASS board wake: physical restore, covered console, policy, cancellation and notification order")
+    }
+
     private static func testLockAndFocusScheduling() {
+        let immediate = OPDSleepLockCycle.immediate
+        check(immediate(NSNumber(value: 0)) == true, "explicit immediate requirement")
+        check(immediate(NSNumber(value: 3)) == false, "honor deferred lock")
+        check(immediate(NSNumber(value: Int32.max)) == false, "honor never")
+        check(immediate(nil) == nil && immediate("0") == nil && immediate(false) == nil, "no implicit lock policy")
+        check(immediate(-1) == nil && immediate(0.0) == nil, "malformed grace period")
+        var cycle = OPDSleepLockCycle()
+        func checkWake(_ ticket: UInt64, _ lit: Bool? = true, visible: Bool = true, owner: Bool = true,
+                       locked: Bool = false, grace: Bool? = true, switching: Bool = false,
+                       settled: Bool = true) -> OPDSleepLockCycle.Decision {
+            cycle.decide(ticket, now: 12, panelLit: lit, visible: visible, owner: owner,
+                         locked: locked, immediate: grace, switching: switching, settled: settled)
+        }
+        check(cycle.systemWake(now: 9) == nil, "ordinary display sleep")
+        check(cycle.announce(now: 10, eligible: true) && cycle.holdsSwitch(now: 10), "hold first")
+        check(!cycle.announce(now: 11, eligible: true), "deduplicate system sleep")
+        cycle.displayChanged(lit: true)
+        check(checkWake(cycle.generation) == .ignore, "no handoff on a stray early display wake")
+        let firstTicket = cycle.systemWake(now: 11)!
+        check(cycle.systemWake(now: 11) == nil, "deduplicate system resume")
+        check(checkWake(firstTicket, false) == .wait, "physical LCD still blank")
+        check(checkWake(firstTicket, visible: false) == .wait, "curtain still on screen")
+        check(checkWake(firstTicket, locked: true, settled: false) == .wait, "transient lock")
+        check(checkWake(firstTicket) == .lock && checkWake(firstTicket) == .ignore, "one native lock")
+        func resume(_ enabled: Bool = true) -> UInt64 {
+            check(cycle.announce(now: 10, eligible: enabled), "new cycle")
+            return cycle.systemWake(now: 11)!
+        }
+        let reversed = resume()
+        func request(_ ticket: UInt64, _ lit: Bool?, owner: Bool = true, locked: Bool = false,
+                     grace: Bool? = true, switching: Bool = false) -> Bool {
+            cycle.takeNativeRequest(ticket, now: 12, panelLit: lit, owner: owner,
+                                    locked: locked, immediate: grace, switching: switching)
+        }
+        check(!request(reversed, false) && !request(reversed, nil), "no native request in dark wake")
+        check(!request(reversed, true, locked: true) && !request(reversed, true, owner: false),
+              "do not ask twice or lock another console")
+        check(!request(reversed, true, grace: false) && !request(reversed, true, grace: nil)
+              && !request(reversed, true, switching: true), "policy must still apply at wake")
+        check(request(reversed, true) && !request(reversed, true), "one early native lock per wake")
+        check(checkWake(reversed, visible: false) == .wait, "never switch under a curtain")
+        check(checkWake(reversed, nil) == .wait, "older kernel waits for display notification")
+        cycle.displayChanged(lit: true)
+        check(checkWake(reversed, nil, locked: true) == .locked, "already locked")
+        check(!request(reversed, true), "expired tickets cannot lock")
+        let pending = resume()
+        check(request(pending, true) && checkWake(pending) == .finish, "no double native lock")
+        check(checkWake(resume(), grace: false) == .finish, "respect delayed setting")
+        check(checkWake(resume(), grace: nil) == .finish, "unknown policy")
+        check(checkWake(resume(), owner: false) == .finish, "other console")
+        check(checkWake(resume(), switching: true) == .finish, "existing handoff")
+        check(checkWake(resume(false)) == .finish, "no new lock for previously locked console")
+        let staleTicket = resume()
+        cycle.end()
+        check(checkWake(staleTicket) == .ignore, "session departure cancels retry")
+        check(cycle.announce(now: 13, eligible: true) && cycle.holdsSwitch(now: 72.9), "fresh hold")
+        check(!cycle.holdsSwitch(now: 73) && cycle.announce(now: 74, eligible: true), "abandoned sleep")
+        print("PASS immediate sleep lock: zero grace, confirmed LCD, session, system and display ordering")
+
+        func direct(_ armed: Bool = true, visible: Bool = true, lit: Bool? = true,
+                    owner: Bool = true, locked: Bool = false, grace: Bool? = true,
+                    switching: Bool = false, ready: Bool = true) -> OPDSleepLockCycle.Decision {
+            let ticket = resume(armed)
+            let canSwitch = visible && lit == true && ready
+            let native = cycle.takeNativeRequest(ticket, now: 12, panelLit: lit, owner: owner,
+                locked: locked, immediate: grace, switching: switching, directReady: canSwitch)
+            let decision = cycle.decide(ticket, now: 12, panelLit: lit, visible: visible, owner: owner,
+                locked: locked, immediate: grace, switching: switching, settled: true, directReady: canSwitch)
+            if native {
+                check(decision != .direct && decision != .lock, "never request both locks")
+                return .lock
+            }
+            return decision
+        }
+        check(direct() == .direct, "visible OPD wake skips native request")
+        let handoff = cycle.generation
+        func route(_ ticket: UInt64, owner: Bool = true, lit: Bool? = true, locked: Bool = false,
+                   grace: Bool? = true, ready: Bool = true) -> OPDSleepLockCycle.Handoff {
+            cycle.handoff(ticket, owner: owner, panelLit: lit, locked: locked,
+                          immediate: grace, ready: ready)
+        }
+        check(route(handoff) == .switchUser, "rechecked visible wake")
+        check(route(handoff, ready: false) == .native, "lost readiness or ignored switch")
+        check(route(handoff, locked: true) == .locked, "native lock during audio drain")
+        check(route(handoff, owner: false) == .cancel && route(handoff, lit: false) == .cancel &&
+              route(handoff, lit: nil) == .cancel, "no action off-console or in dark wake")
+        check(route(handoff, grace: nil) == .cancel && route(handoff, grace: false) == .cancel,
+              "policy changed during audio drain")
+        cycle.end()
+        check(route(handoff, ready: false) == .cancel, "unlock cancels timeout")
+        check(direct() == .direct, "next independent wake")
+        let previous = cycle.generation
+        check(direct(false) == .finish && route(previous) == .cancel, "new sleep invalidates old switch")
+        check(direct(visible: false) == .lock, "never switch below WindowServer curtain")
+        check(direct(lit: false) == .wait && direct(lit: nil) == .wait, "wait for LCD evidence")
+        check(direct(owner: false) == .finish && direct(switching: true) == .finish, "handoff ownership")
+        check(direct(grace: nil) == .finish && direct(grace: false) == .finish, "no policy inference")
+        check(direct(locked: true) == .locked, "preserve confirmed lock path")
+        check(direct(ready: false) == .lock, "missing OPD falls back to native")
+        print("PASS direct OPD wake: single handoff, fallback, curtain, unlock, ownership and policy")
+
+        testBoardWake()
+        testPanelSleep()
+
+        var display = OPDLockPresentation(ticket: 0x1fffffff)
+        check(display.word(.arm) == Int32.max - 2 && display.word(.cover) == Int32.max - 1 &&
+              display.word(.release) == Int32.max - 3, "ticket and command fit signed sysctl")
+        check(!display.canReveal(now: 0, onConsole: false), "never release an arm on transient departure")
+        display.beginSwitch()
+        check(!display.canReveal(now: 1.0, onConsole: false), "first change starts settling")
+        check(!display.canReveal(now: 1.2, onConsole: nil), "missing session invalidates sample")
+        check(!display.canReveal(now: 1.4, onConsole: false), "new sample after unknown")
+        check(!display.canReveal(now: 1.5, onConsole: true), "return to console cancels departure")
+        check(!display.canReveal(now: 2.9, onConsole: false), "wait for console after OPD ordering")
+        check(!display.canReveal(now: 3.0, onConsole: false), "wait for compositor")
+        check(display.canReveal(now: 3.1, onConsole: false), "stable console handoff")
+        print("PASS lock presentation: ticket, missing session, transient and stable departure")
+        var row: [String: Any] = ["kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": true,
+                                  "kCGSSessionUserIDKey": 501]
+        func registry(_ users: [[String: Any]]) -> Bool {
+            OPDLockPresentation.lockedConsole(users, uid: 501, now: 1000)
+        }
+        check(!registry([row]), "sleep bit alone never covers")
+        row["CGSSessionScreenLockedTime"] = 1001
+        check(!registry([row]), "future deadline")
+        row["CGSSessionScreenLockedTime"] = 1000
+        check(registry([row]) && !registry([row, row]), "unique active expired deadline")
+        row["CGSSessionScreenLockedTime"] = true
+        check(!registry([row]), "reject malformed deadline")
+        row["CGSSessionScreenIsLocked"] = true
+        check(registry([row]), "explicit system lock")
+        row["kCGSSessionUserIDKey"] = 502
+        check(!registry([row]), "unrelated session")
+        print("PASS lock edge: power, policy, deadline, explicit lock and console owner")
         check(OPDLoginStatus().coldBoot == .unknown, "missing login fields")
         check(OPDLoginStatus(system: true, boot: nil, used: false).coldBoot == .unknown, "old daemon")
         check(OPDLoginStatus(system: false, boot: true, used: false).coldBoot == .inactive, "system login off")

@@ -70,6 +70,19 @@ writes. Slider changes while the display sleeps become the level for the next
 wake. The panel uses the board interface directly and can be used to test the
 backlight independently of WindowServer.
 
+An optional `kern.tb710fu_lock_display` transaction keeps the two SY7758s
+dark during a loginwindow handoff. The default is idle. A console process
+writes `(ticket << 2) | command` with a fresh nonzero 29-bit ticket.
+Use 1 before sleep to cover the next wake (45 s of awake time to arm),
+2 for an existing lock on a lit panel, and 0 to finish. Only the owner
+PID and ticket may shorten the hold, even after the session moves off
+console. Reads return 0 idle, 1 armed, 2 covered or 3 retrying a restore.
+The timer starts on logical wake or immediate cover and expires after
+4.5 s even if the client exits. It never powers up a sleeping panel.
+Brightness changes during a hold update the saved level. The display PM
+edge, touch and standby counters follow logical power. This transition
+has no effect on authentication, input routing or any external display.
+
 For a hardware smoke test, move the slider to 25%, 50%, and 100%. The two SY7758
 levels reported by the CDC `bl` command should agree and the panel should visibly dim
 or brighten at each step. Then set 25%, wait for display sleep, and verify both

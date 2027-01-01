@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <sys/param.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 
 #include "Tb710fuBacklightControl.h"
@@ -35,6 +36,20 @@ static int panel_brightness_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_brightness,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, panel_brightness_sysctl, "I", "TB710FU panel brightness in percent");
+
+static int lock_display_sysctl SYSCTL_HANDLER_ARGS
+{
+    int state = tb710fu_lock_display_state();
+    int err = sysctl_handle_int(oidp, &state, 0, req);
+    if (err || !req->newptr) return err;
+    return tb710fu_lock_display_request(state, proc_selfpid());
+}
+
+/* A console process may request a bounded transition. Only that process
+ * may finish it, including after loginwindow takes the console. */
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lock_display,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, lock_display_sysctl, "I", "TB710FU lock transition (ticket << 2 | 0 release, 1 next wake, 2 now)");
 
 static int auto_brightness_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -119,13 +134,78 @@ static int cdc_keep_in_sleep_sysctl SYSCTL_HANDLER_ARGS
     int val = tb710fu_cdc_keep_in_sleep_get();
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
-    tb710fu_cdc_keep_in_sleep_set(val != 0);
+    if (val < 0 || val > 2) return EINVAL;
+    tb710fu_cdc_keep_in_sleep_set(val);
     return 0;
 }
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_cdc_keep_in_sleep,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cdc_keep_in_sleep_sysctl, "I", "Keep USB CDC COM5 active across sleep (0=suspend, 1=keep)");
+    NULL, 0, cdc_keep_in_sleep_sysctl, "I", "USB CDC across sleep: 0=suspend, 1=keep, 2=auto (keep only when USB host connected)");
+
+static int standby_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[448];
+    const size_t length = tb710fu_standby_status(status, sizeof(status));
+    if (!length) return EAGAIN;
+    return SYSCTL_OUT(req, status, length + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_standby_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, standby_status_sysctl, "A", "TB710FU backlight uptime and standby transitions");
+
+static int pen_sleep_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_pen_sleep_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    tb710fu_pen_sleep_set(val);
+    return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_sleep,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pen_sleep_sysctl, "I", "TB710FU Pro BLE pointer parking during sleep entry (1 default, 0 off)");
+
+static int pen_sleep_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[384];
+    const size_t n = tb710fu_pen_sleep_status(status, sizeof(status));
+    if (!n) return EAGAIN;
+    return SYSCTL_OUT(req, status, n + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_sleep_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pen_sleep_status_sysctl, "A", "TB710FU Pro BLE sleep transitions");
+
+static int pen_sleep_detail_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char detail[384];
+    const size_t n = tb710fu_pen_sleep_detail(detail, sizeof(detail));
+    if (!n) return EAGAIN;
+    return SYSCTL_OUT(req, detail, n + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_sleep_detail,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pen_sleep_detail_sysctl, "A", "TB710FU Pro BLE sleep end reasons and hold duration");
 
 static int sleep_drain_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -207,7 +287,7 @@ static int touch_status_sysctl SYSCTL_HANDLER_ARGS
     (void)arg1;
     (void)arg2;
     if (req->newptr) return EPERM;
-    char status[512];
+    char status[768];
     const size_t length = tb710fu_touch_status(status, sizeof(status));
     return SYSCTL_OUT(req, status, length + 1u);
 }
