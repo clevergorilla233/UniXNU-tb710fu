@@ -1,0 +1,37 @@
+workflows:
+  opd12_touch_suite:
+    name: Build OPD 12 touch suite
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build OPDTouchControl.app
+        script: |
+          set -euo pipefail
+          mkdir -p "$CM_BUILD_DIR/out" "$CM_BUILD_DIR/artifacts"
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$CM_BUILD_DIR/out"
+      - name: Build OPDUnlock lock-screen suite
+        script: |
+          set -euo pipefail
+          bash tools/tb710fu-touch-suite/OPDUnlock/build_and_install.sh "$CM_BUILD_DIR/out/OPDUnlock"
+      - name: Verify and package
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          cd "$CM_BUILD_DIR/out"
+          APP="$CM_BUILD_DIR/out/OPDTouchControl.app"
+          UNLOCK="$CM_BUILD_DIR/out/OPDUnlock"
+          test -x "$APP/Contents/MacOS/OPDTouchControl"
+          test -x "$APP/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/MacOS/OPDTouchControlWidget"
+          test -x "$UNLOCK/OPDUnlockPlugin.bundle/Contents/MacOS/OPDUnlockPlugin"
+          test -x "$UNLOCK/opd-unlockd"
+          test -x "$UNLOCK/opd-unlock-ctl"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign --verify --strict --verbose=2 "$UNLOCK/OPDUnlockPlugin.bundle"
+          ditto -c -k --keepParent OPDTouchControl.app "$CM_BUILD_DIR/artifacts/OPDTouchControl.app.zip"
+          ditto -c -k --keepParent OPDUnlock "$CM_BUILD_DIR/artifacts/OPDUnlock-suite.zip"
+          ls -lh "$CM_BUILD_DIR/artifacts"
+    artifacts:
+      - "$CM_BUILD_DIR/artifacts/*.zip"
