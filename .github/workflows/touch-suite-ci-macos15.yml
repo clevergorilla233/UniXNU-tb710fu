@@ -1,0 +1,64 @@
+name: Build OPD 12 touch suite (macos-15)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 26 and show toolchain
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          for x in /Applications/Xcode_26.6.app /Applications/Xcode_26.5.app /Applications/Xcode_26.4.app /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.app /Applications/Xcode_26.0.app /Applications/Xcode.app; do
+            if [ -d "$x/Contents/Developer" ]; then
+              sudo xcode-select -s "$x/Contents/Developer"
+              echo "DEVELOPER_DIR=$x/Contents/Developer" >> "$GITHUB_ENV"
+              echo "Selected $x"
+              break
+            fi
+          done
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          swiftc --version
+      - name: Build OPDTouchControl.app
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$OUT"
+      - name: Build OPDUnlock lock-screen suite
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out/OPDUnlock"
+          bash tools/tb710fu-touch-suite/OPDUnlock/build_and_install.sh "$OUT"
+      - name: Verify bundles
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/out/OPDTouchControl.app"
+          UNLOCK="$RUNNER_TEMP/out/OPDUnlock"
+          test -x "$APP/Contents/MacOS/OPDTouchControl"
+          test -x "$APP/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/MacOS/OPDTouchControlWidget"
+          test -x "$UNLOCK/OPDUnlockPlugin.bundle/Contents/MacOS/OPDUnlockPlugin"
+          test -x "$UNLOCK/opd-unlockd"
+          test -x "$UNLOCK/opd-unlock-ctl"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign --verify --strict --verbose=2 "$UNLOCK/OPDUnlockPlugin.bundle"
+          du -sh "$APP" "$UNLOCK"
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          cd "$RUNNER_TEMP/out"
+          ditto -c -k --keepParent OPDTouchControl.app "$RUNNER_TEMP/artifacts/OPDTouchControl.app.zip"
+          ditto -c -k --keepParent OPDUnlock "$RUNNER_TEMP/artifacts/OPDUnlock-suite.zip"
+          ls -lh "$RUNNER_TEMP/artifacts"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OPD12-touch-suite-macos15
+          path: ${{ runner.temp }}/artifacts/*
+          if-no-files-found: error
+          retention-days: 14
