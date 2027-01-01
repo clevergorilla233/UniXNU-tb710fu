@@ -1,0 +1,57 @@
+name: Build OPD 12 touch suite
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          swiftc --version
+          ls -d /Applications/Xcode*.app
+      - name: Build OPDTouchControl.app
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$OUT"
+      - name: Build OPDUnlock lock-screen suite
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out/OPDUnlock"
+          bash tools/tb710fu-touch-suite/OPDUnlock/build_and_install.sh "$OUT"
+      - name: Verify bundles
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/out/OPDTouchControl.app"
+          UNLOCK="$RUNNER_TEMP/out/OPDUnlock"
+          test -x "$APP/Contents/MacOS/OPDTouchControl"
+          test -x "$APP/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/MacOS/OPDTouchControlWidget"
+          test -x "$UNLOCK/OPDUnlockPlugin.bundle/Contents/MacOS/OPDUnlockPlugin"
+          test -x "$UNLOCK/opd-unlockd"
+          test -x "$UNLOCK/opd-unlock-ctl"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign --verify --strict --verbose=2 "$UNLOCK/OPDUnlockPlugin.bundle"
+          file "$APP/Contents/MacOS/OPDTouchControl" "$UNLOCK/OPDUnlockPlugin.bundle/Contents/MacOS/OPDUnlockPlugin"
+          du -sh "$APP" "$UNLOCK"
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          cd "$RUNNER_TEMP/out"
+          ditto -c -k --keepParent OPDTouchControl.app "$RUNNER_TEMP/artifacts/OPDTouchControl.app.zip"
+          ditto -c -k --keepParent OPDUnlock "$RUNNER_TEMP/artifacts/OPDUnlock-suite.zip"
+          ls -lh "$RUNNER_TEMP/artifacts"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OPD12-touch-suite
+          path: ${{ runner.temp }}/artifacts/*
+          if-no-files-found: error
+          retention-days: 14
